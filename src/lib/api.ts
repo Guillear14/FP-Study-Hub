@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AiStatus,
   AppError,
@@ -10,6 +10,7 @@ import type {
   Flashcard,
   FlashcardFilter,
   FlashcardInput,
+  ImportProgress,
   ImportRequest,
   ImportSummary,
   Module,
@@ -26,6 +27,11 @@ export function errorMessage(e: unknown): string {
   if (typeof e === "string") return e;
   if (e && typeof e === "object" && "message" in e) return String((e as AppError).message);
   return "Error desconocido";
+}
+
+/** El backend devolvió `AppError::Cancelled`. */
+export function isCancelled(e: unknown): boolean {
+  return !!e && typeof e === "object" && (e as AppError).kind === "cancelled";
 }
 
 // Comunicación exclusiva con el backend Rust mediante invoke(); sin HTTP intermedio.
@@ -73,7 +79,12 @@ export const api = {
   logStudySession: (moduleId: number | null, kind: "pomodoro" | "review" | "exam" | "reading", minutes: number) =>
     invoke<void>("log_study_session", { moduleId, kind, minutes }),
 
-  importSource: (request: ImportRequest) => invoke<ImportSummary>("import_source", { request }),
+  importSource: (request: ImportRequest, onProgress: (p: ImportProgress) => void) => {
+    const channel = new Channel<ImportProgress>();
+    channel.onmessage = onProgress;
+    return invoke<ImportSummary>("import_source", { request, onProgress: channel });
+  },
+  cancelImport: () => invoke<boolean>("cancel_import"),
   getSettings: () => invoke<Record<string, string>>("get_settings"),
   setSetting: (key: string, value: string) => invoke<void>("set_setting", { key, value }),
   checkAi: (endpoint: string, apiKey?: string) => invoke<AiStatus>("check_ai", { endpoint, apiKey: apiKey || null }),

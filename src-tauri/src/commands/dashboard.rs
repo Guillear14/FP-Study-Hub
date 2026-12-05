@@ -4,7 +4,7 @@ use tauri::State;
 
 use super::modules::query_modules;
 use super::Db;
-use crate::db::{lock, today};
+use crate::db::{today, today_date};
 use crate::error::{AppError, AppResult};
 use crate::models::{Dashboard, UpcomingDay};
 use crate::srs::due_date_in;
@@ -42,7 +42,7 @@ pub fn build_dashboard(conn: &Connection) -> AppResult<Dashboard> {
         .filter_map(|r| r.ok())
         .filter_map(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
         .collect();
-    let today_date = chrono::Local::now().date_naive();
+    let today_date = today_date();
 
     let one = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> AppResult<i64> { Ok(conn.query_row(sql, p, |r| r.get(0))?) };
 
@@ -92,13 +92,13 @@ pub fn build_dashboard(conn: &Connection) -> AppResult<Dashboard> {
 }
 
 #[tauri::command]
-pub fn get_dashboard(db: State<'_, Db>) -> AppResult<Dashboard> {
-    build_dashboard(&*lock(&db)?)
+pub async fn get_dashboard(db: State<'_, Db>) -> AppResult<Dashboard> {
+    db.run(|conn| build_dashboard(conn)).await
 }
 
 /// Registra una sesión de estudio (p. ej. un pomodoro completado).
 #[tauri::command]
-pub fn log_study_session(db: State<'_, Db>, module_id: Option<i64>, kind: String, minutes: i64) -> AppResult<()> {
+pub async fn log_study_session(db: State<'_, Db>, module_id: Option<i64>, kind: String, minutes: i64) -> AppResult<()> {
     if !(1..=600).contains(&minutes) {
         return Err(AppError::Validation("Duración de sesión no válida".into()));
     }
@@ -106,11 +106,14 @@ pub fn log_study_session(db: State<'_, Db>, module_id: Option<i64>, kind: String
         "pomodoro" | "review" | "exam" | "reading" => kind,
         _ => return Err(AppError::Validation(format!("Tipo de sesión no válido: {kind}"))),
     };
-    lock(&db)?.execute(
-        "INSERT INTO study_sessions (module_id, kind, minutes) VALUES (?1, ?2, ?3)",
-        params![module_id, kind, minutes],
-    )?;
-    Ok(())
+    db.run(move |conn| {
+        conn.execute(
+            "INSERT INTO study_sessions (module_id, kind, minutes) VALUES (?1, ?2, ?3)",
+            params![module_id, kind, minutes],
+        )?;
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]

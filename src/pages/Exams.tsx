@@ -25,6 +25,15 @@ export default function Exams() {
   const [tab, setTab] = useState<Tab>("new");
   const [running, setRunning] = useState<Running | null>(null);
   const [result, setResult] = useState<ExamResult | null>(null);
+  const { setLeaveGuard } = useApp();
+
+  // Con un examen en curso, cambiar de vista (barra lateral o Ctrl+1..5) pide confirmación.
+  const examRunning = running !== null;
+  useEffect(() => {
+    if (!examRunning) return;
+    setLeaveGuard(() => confirm("Hay un examen en curso. Si sales se perderán las respuestas. ¿Salir?"));
+    return () => setLeaveGuard(null);
+  }, [examRunning, setLeaveGuard]);
 
   const header = (
     <PageHeader
@@ -221,10 +230,18 @@ function ExamRunner({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || submitting) return;
+      const target = e.target as HTMLElement;
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable) return;
+      if (document.querySelector("[role=dialog]")) return;
+      // Enter sobre un botón enfocado ya lo activa: no avanzar además de pregunta.
+      if (e.key === "Enter" && target.tagName === "BUTTON") return;
       const n = Number(e.key);
-      if (n >= 1 && n <= q.options.length) select(n - 1);
+      if (Number.isInteger(n) && n >= 1 && n <= q.options.length) select(n - 1);
       else if (e.key === "ArrowRight" || e.key === "Enter") go(1);
       else if (e.key === "ArrowLeft") go(-1);
+      else return;
+      e.preventDefault();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

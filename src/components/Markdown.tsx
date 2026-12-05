@@ -1,4 +1,5 @@
-import { memo } from "react";
+import { memo, type MouseEvent } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { CodeBlock } from "./CodeBlock";
@@ -54,8 +55,15 @@ const components: Components = {
     return <CodeBlock code={textOf(codeEl)} lang={lang} />;
   },
   a({ href, children }) {
+    // En Tauri `target=_blank` no abre nada: los enlaces web se abren en el navegador del
+    // sistema (permiso `opener:allow-open-url`, limitado a http/https).
+    const external = !!href && /^https?:\/\//i.test(href);
+    const onClick = (e: MouseEvent<HTMLAnchorElement>) => {
+      e.preventDefault();
+      if (external) openUrl(href).catch((err) => console.error("No se pudo abrir el enlace", err));
+    };
     return (
-      <a href={href} target="_blank" rel="noreferrer noopener">
+      <a href={href} onClick={onClick} title={external ? href : undefined} rel="noreferrer noopener">
         {children}
       </a>
     );

@@ -2,9 +2,13 @@
 //!
 //! - **Difícil (1)**: la tarjeta costó o no se sabía. Se reinicia la racha
 //!   (`repetitions = 0`), cuenta como fallo, baja la facilidad y vuelve mañana.
-//!   El frontend además la reencola una vez en la misma sesión.
+//!   El frontend la vuelve a mostrar una vez al final de la sesión, pero esa
+//!   segunda vista es solo práctica: **no** se envía al backend, así que una tarjeta
+//!   nunca se penaliza dos veces el mismo día.
 //! - **Bien (2)**: intervalos 1 → 3 → intervalo × facilidad.
 //! - **Fácil (3)**: sube la facilidad y aplica un bonus de ×1.3.
+
+use chrono::NaiveDate;
 
 use crate::error::{AppError, AppResult};
 
@@ -77,27 +81,43 @@ pub fn schedule(s: SrsState, rating: Rating) -> SrsState {
     next
 }
 
-/// Fecha (YYYY-MM-DD) dentro de `days` días a partir de hoy.
+/// Intervalos (días) que resultarían de pulsar Difícil, Bien o Fácil, para mostrarlos
+/// en los botones sin duplicar la fórmula en el frontend.
+pub fn preview(s: SrsState) -> [i64; 3] {
+    [Rating::Hard, Rating::Good, Rating::Easy].map(|r| schedule(s, r).interval_days)
+}
+
+/// Fecha (YYYY-MM-DD) `days` días después de `from`.
+pub fn due_date_from(from: NaiveDate, days: i64) -> String {
+    (from + chrono::Duration::days(days)).format("%Y-%m-%d").to_string()
+}
+
+/// Fecha (YYYY-MM-DD) dentro de `days` días a partir de hoy (hora local).
 pub fn due_date_in(days: i64) -> String {
-    (chrono::Local::now().date_naive() + chrono::Duration::days(days))
-        .format("%Y-%m-%d")
-        .to_string()
+    due_date_from(crate::db::today_date(), days)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn d(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
     #[test]
-    fn good_progression_grows() {
+    fn good_progression_follows_sm2() {
+        // ease 2.5: 1 → 3 → round(3×2.5)=8 → round(8×2.5)=20 → 50
         let mut s = SrsState::default();
-        let mut seen = vec![];
-        for _ in 0..5 {
-            s = schedule(s, Rating::Good);
-            seen.push(s.interval_days);
-        }
-        assert_eq!(&seen[..3], &[1, 3, 8]);
-        assert!(seen.windows(2).all(|w| w[1] > w[0]));
+        let seen: Vec<i64> = (0..5)
+            .map(|_| {
+                s = schedule(s, Rating::Good);
+                s.interval_days
+            })
+            .collect();
+        assert_eq!(seen, vec![1, 3, 8, 20, 50]);
+        assert_eq!(s.repetitions, 5);
+        assert!((s.ease - 2.5).abs() < 1e-9, "Bien no cambia la facilidad");
     }
 
     #[test]
@@ -107,25 +127,70 @@ mod tests {
         assert_eq!(n.interval_days, 1);
         assert_eq!(n.repetitions, 0);
         assert_eq!(n.lapses, 1);
-        assert!((n.ease - MIN_EASE).abs() < 1e-9);
+        assert!((n.ease - MIN_EASE).abs() < 1e-9, "la facilidad nunca baja de {MIN_EASE}");
+        // Otra vez Difícil: se queda en el mínimo.
+        assert!((schedule(n, Rating::Hard).ease - MIN_EASE).abs() < 1e-9);
+    }
+
+    #[test]
+    fn relearning_after_lapse_restarts_ladder_with_lower_ease() {
+        let mut s = SrsState { ease: 2.5, interval_days: 50, repetitions: 5, lapses: 0 };
+        s = schedule(s, Rating::Hard);
+        assert!((s.ease - 2.3).abs() < 1e-9);
+        s = schedule(s, Rating::Good);
+        assert_eq!(s.interval_days, 1);
+        s = schedule(s, Rating::Good);
+        assert_eq!(s.interval_days, 3);
+        s = schedule(s, Rating::Good);
+        assert_eq!(s.interval_days, 7, "round(3 × 2.3) = 7");
     }
 
     #[test]
     fn easy_beats_good() {
         let s = SrsState { ease: 2.5, interval_days: 10, repetitions: 3, lapses: 0 };
-        assert!(schedule(s, Rating::Easy).interval_days > schedule(s, Rating::Good).interval_days);
+        let easy = schedule(s, Rating::Easy);
+        assert!(easy.interval_days > schedule(s, Rating::Good).interval_days);
+        assert_eq!(easy.interval_days, 34, "round(10 × 2.65 × 1.3) = 34");
+        assert!((easy.ease - 2.65).abs() < 1e-9);
         assert_eq!(schedule(SrsState::default(), Rating::Easy).interval_days, 4);
+    }
+
+    #[test]
+    fn interval_always_grows_even_with_min_ease() {
+        // Con facilidad mínima y un intervalo de 1, round(1×1.3)=1: se fuerza +1.
+        let s = SrsState { ease: MIN_EASE, interval_days: 1, repetitions: 2, lapses: 3 };
+        assert_eq!(schedule(s, Rating::Good).interval_days, 2);
+        assert_eq!(schedule(s, Rating::Easy).interval_days, 3);
     }
 
     #[test]
     fn interval_is_capped() {
         let s = SrsState { ease: 3.0, interval_days: 300, repetitions: 10, lapses: 0 };
         assert_eq!(schedule(s, Rating::Easy).interval_days, MAX_INTERVAL);
+        assert_eq!(schedule(s, Rating::Good).interval_days, MAX_INTERVAL);
+    }
+
+    #[test]
+    fn preview_matches_schedule() {
+        let s = SrsState { ease: 2.5, interval_days: 8, repetitions: 3, lapses: 0 };
+        assert_eq!(preview(s), [1, 20, 28], "Fácil: round(8 × 2.65 × 1.3) = 28");
+        assert_eq!(preview(SrsState::default()), [1, 1, 4]);
+    }
+
+    #[test]
+    fn due_dates_cross_month_year_and_leap_day() {
+        assert_eq!(due_date_from(d("2026-12-05"), 1), "2026-12-06");
+        assert_eq!(due_date_from(d("2026-12-30"), 3), "2027-01-02");
+        assert_eq!(due_date_from(d("2028-02-28"), 1), "2028-02-29", "2028 es bisiesto");
+        assert_eq!(due_date_from(d("2027-02-28"), 1), "2027-03-01");
+        assert_eq!(due_date_from(d("2026-01-31"), MAX_INTERVAL), "2027-01-31");
     }
 
     #[test]
     fn rating_validation() {
         assert!(Rating::try_from(0).is_err());
+        assert!(Rating::try_from(4).is_err());
+        assert_eq!(Rating::try_from(1).unwrap(), Rating::Hard);
         assert_eq!(Rating::try_from(3).unwrap(), Rating::Easy);
     }
 }

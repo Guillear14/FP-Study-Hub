@@ -94,6 +94,10 @@ pub struct Flashcard {
     pub lapses: i64,
     pub due_date: String,
     pub last_reviewed: Option<String>,
+    /// El archivo de origen cambió tras importar la tarjeta y ya tenía repasos.
+    pub stale: bool,
+    /// Días hasta el próximo repaso si se pulsa Difícil, Bien o Fácil.
+    pub next_intervals: [i64; 3],
 }
 
 #[derive(Debug, Deserialize)]
@@ -266,7 +270,14 @@ pub struct ImportSummary {
     pub code_files: i64,
     pub flashcards: i64,
     pub ai_flashcards: i64,
+    /// Archivos sin cambios desde la última importación (o con contenido idéntico en el módulo).
     pub duplicates_skipped: i64,
+    /// Apuntes ya importados cuyo archivo de origen cambió y se han actualizado.
+    pub notes_updated: i64,
+    /// Tarjetas sin repasar eliminadas porque su archivo de origen cambió.
+    pub cards_removed: i64,
+    /// Tarjetas con historial de repasos conservadas y marcadas como «origen modificado».
+    pub cards_marked_stale: i64,
     pub modules_created: Vec<String>,
     pub modules_used: Vec<String>,
     pub warnings: Vec<String>,
@@ -279,4 +290,15 @@ pub struct AiStatus {
     pub endpoint: String,
     pub models: Vec<String>,
     pub message: String,
+}
+
+/// Evento de progreso de una importación, enviado por un `tauri::ipc::Channel`.
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProgress {
+    /// `git`, `scan`, `ai`, `save` o `done`.
+    pub stage: &'static str,
+    pub message: String,
+    pub current: usize,
+    pub total: usize,
 }

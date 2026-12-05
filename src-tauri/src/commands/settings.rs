@@ -4,7 +4,6 @@ use rusqlite::params;
 use tauri::State;
 
 use super::Db;
-use crate::db::lock;
 use crate::error::{AppError, AppResult};
 use crate::importer::ai;
 use crate::models::AiStatus;
@@ -13,23 +12,31 @@ use crate::models::AiStatus;
 const ALLOWED_KEYS: &[&str] = &["ai_endpoint", "ai_model", "pomodoro_work", "pomodoro_break", "import_extensions"];
 
 #[tauri::command]
-pub fn get_settings(db: State<'_, Db>) -> AppResult<HashMap<String, String>> {
-    let conn = lock(&db)?;
-    let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+pub async fn get_settings(db: State<'_, Db>) -> AppResult<HashMap<String, String>> {
+    db.run(|conn| {
+        let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn set_setting(db: State<'_, Db>, key: String, value: String) -> AppResult<()> {
+pub async fn set_setting(db: State<'_, Db>, key: String, value: String) -> AppResult<()> {
     if !ALLOWED_KEYS.contains(&key.as_str()) {
         return Err(AppError::Validation(format!("Ajuste desconocido: {key}")));
     }
-    lock(&db)?.execute(
-        "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![key, value.trim()],
-    )?;
-    Ok(())
+    if value.chars().count() > 2_000 {
+        return Err(AppError::Validation("Valor de ajuste demasiado largo".into()));
+    }
+    db.run(move |conn| {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value.trim()],
+        )?;
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]

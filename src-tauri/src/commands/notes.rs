@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use tauri::State;
 
 use super::{require, unique_violation, Db};
-use crate::db::{insert_card, lock, now, sha256};
+use crate::db::{insert_card, now, sha256};
 use crate::error::{AppError, AppResult};
 use crate::importer::code_parser::{self, ItemKind, Lang};
 use crate::importer::markdown;
@@ -62,9 +62,12 @@ fn validate(input: &NoteInput) -> AppResult<ValidNote> {
 }
 
 #[tauri::command]
-pub fn list_notes(db: State<'_, Db>, module_id: Option<i64>, search: Option<String>) -> AppResult<Vec<NoteSummary>> {
-    let conn = lock(&db)?;
+pub async fn list_notes(db: State<'_, Db>, module_id: Option<i64>, search: Option<String>) -> AppResult<Vec<NoteSummary>> {
     let pattern = search.filter(|s| !s.trim().is_empty()).map(|s| format!("%{}%", s.trim()));
+    db.run(move |conn| query_notes(conn, module_id, pattern)).await
+}
+
+fn query_notes(conn: &Connection, module_id: Option<i64>, pattern: Option<String>) -> AppResult<Vec<NoteSummary>> {
     let mut stmt = conn.prepare(
         "SELECT id, module_id, title, topic, kind, language, source_path, updated_at FROM notes
          WHERE (?1 IS NULL OR module_id = ?1)
@@ -87,54 +90,68 @@ pub fn list_notes(db: State<'_, Db>, module_id: Option<i64>, search: Option<Stri
 }
 
 #[tauri::command]
-pub fn get_note(db: State<'_, Db>, id: i64) -> AppResult<Note> {
-    get_note_row(&*lock(&db)?, id)
+pub async fn get_note(db: State<'_, Db>, id: i64) -> AppResult<Note> {
+    db.run(move |conn| get_note_row(conn, id)).await
 }
 
 #[tauri::command]
-pub fn create_note(db: State<'_, Db>, input: NoteInput) -> AppResult<Note> {
+pub async fn create_note(db: State<'_, Db>, input: NoteInput) -> AppResult<Note> {
     let v = validate(&input)?;
-    let conn = lock(&db)?;
-    conn.execute(
-        "INSERT INTO notes (module_id, title, topic, kind, language, content, content_hash)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![input.module_id, v.title, v.topic, v.kind, v.language, v.content, sha256(&[&v.content])],
-    )
-    .map_err(|e| unique_violation(e, "Ya existe un apunte con exactamente el mismo contenido"))?;
-    get_note_row(&conn, conn.last_insert_rowid())
-}
-
-#[tauri::command]
-pub fn update_note(db: State<'_, Db>, id: i64, input: NoteInput) -> AppResult<Note> {
-    let v = validate(&input)?;
-    let conn = lock(&db)?;
-    let n = conn
-        .execute(
-            "UPDATE notes SET module_id = ?1, title = ?2, topic = ?3, kind = ?4, language = ?5, content = ?6,
-                content_hash = ?7, updated_at = ?8 WHERE id = ?9",
-            params![input.module_id, v.title, v.topic, v.kind, v.language, v.content, sha256(&[&v.content]), now(), id],
+    db.run(move |conn| {
+        conn.execute(
+            "INSERT INTO notes (module_id, title, topic, kind, language, content, content_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![input.module_id, v.title, v.topic, v.kind, v.language, v.content, sha256(&[&v.content])],
         )
-        .map_err(|e| unique_violation(e, "Ya existe otro apunte con exactamente el mismo contenido"))?;
-    if n == 0 {
-        return Err(AppError::NotFound(format!("apunte {id}")));
-    }
-    get_note_row(&conn, id)
+        .map_err(|e| unique_violation(e, "Ya existe un apunte con exactamente el mismo contenido en este módulo"))?;
+        get_note_row(conn, conn.last_insert_rowid())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn delete_note(db: State<'_, Db>, id: i64) -> AppResult<()> {
-    let n = lock(&db)?.execute("DELETE FROM notes WHERE id = ?1", [id])?;
-    if n == 0 {
-        return Err(AppError::NotFound(format!("apunte {id}")));
-    }
-    Ok(())
+pub async fn update_note(db: State<'_, Db>, id: i64, input: NoteInput) -> AppResult<Note> {
+    let v = validate(&input)?;
+    db.run(move |conn| {
+        // Si el apunte viene de una importación, se marca como editado para que una
+        // reimportación posterior no pise los cambios hechos en la app.
+        let n = conn
+            .execute(
+                "UPDATE notes SET module_id = ?1, title = ?2, topic = ?3, kind = ?4, language = ?5, content = ?6,
+                    content_hash = ?7, updated_at = ?8,
+                    edited_locally = CASE WHEN source_key IS NOT NULL AND content_hash <> ?7 THEN 1 ELSE edited_locally END
+                 WHERE id = ?9",
+                params![input.module_id, v.title, v.topic, v.kind, v.language, v.content, sha256(&[&v.content]), now(), id],
+            )
+            .map_err(|e| unique_violation(e, "Ya existe otro apunte con exactamente el mismo contenido en este módulo"))?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("apunte {id}")));
+        }
+        get_note_row(conn, id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_note(db: State<'_, Db>, id: i64) -> AppResult<()> {
+    db.run(move |conn| {
+        let n = conn.execute("DELETE FROM notes WHERE id = ?1", [id])?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("apunte {id}")));
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Ejecuta los extractores sobre un apunte existente y guarda las tarjetas nuevas.
 #[tauri::command]
-pub fn generate_cards_from_note(db: State<'_, Db>, id: i64) -> AppResult<i64> {
-    let conn = lock(&db)?;
-    let note = get_note_row(&conn, id)?;
+pub async fn generate_cards_from_note(db: State<'_, Db>, id: i64) -> AppResult<i64> {
+    db.run(move |conn| cards_for_note(conn, id)).await
+}
+
+fn cards_for_note(conn: &Connection, id: i64) -> AppResult<i64> {
+    let note = get_note_row(conn, id)?;
     let cards = if note.kind == "markdown" {
         markdown::extract_cards(&note.content)
     } else {
@@ -142,7 +159,7 @@ pub fn generate_cards_from_note(db: State<'_, Db>, id: i64) -> AppResult<i64> {
     };
     let mut inserted = 0;
     for c in &cards {
-        if insert_card(&conn, note.module_id, Some(note.id), c, "import")? {
+        if insert_card(conn, note.module_id, Some(note.id), c, "import")? {
             inserted += 1;
         }
     }
@@ -220,8 +237,22 @@ pub fn cheatsheet_for(note_id: i64, title: &str, kind: &str, language: &str, con
 }
 
 #[tauri::command]
-pub fn get_cheatsheet(db: State<'_, Db>, module_id: i64) -> AppResult<Vec<CheatsheetItem>> {
-    let conn = lock(&db)?;
+pub async fn get_cheatsheet(db: State<'_, Db>, module_id: i64) -> AppResult<Vec<CheatsheetItem>> {
+    // Solo se lee la BD con el mutex tomado; el análisis (costoso) se hace después.
+    let notes = db.run(move |conn| load_module_notes(conn, module_id)).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        notes
+            .iter()
+            .flat_map(|(id, title, kind, lang, content)| cheatsheet_for(*id, title, kind, lang, content))
+            .collect()
+    })
+    .await
+    .map_err(|e| AppError::Task(e.to_string()))
+}
+
+type NoteRow = (i64, String, String, String, String);
+
+fn load_module_notes(conn: &Connection, module_id: i64) -> AppResult<Vec<NoteRow>> {
     let mut stmt = conn.prepare(
         "SELECT id, title, kind, language, content FROM notes WHERE module_id = ?1
          ORDER BY topic COLLATE NOCASE, kind DESC, title COLLATE NOCASE",
@@ -231,8 +262,5 @@ pub fn get_cheatsheet(db: State<'_, Db>, module_id: i64) -> AppResult<Vec<Cheats
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(notes
-        .iter()
-        .flat_map(|(id, title, kind, lang, content)| cheatsheet_for(*id, title, kind, lang, content))
-        .collect())
+    Ok(notes)
 }

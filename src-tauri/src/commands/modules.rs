@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use tauri::State;
 
 use super::{require, unique_violation, Db};
-use crate::db::{lock, today};
+use crate::db::today;
 use crate::error::{AppError, AppResult};
 use crate::models::{Module, ModuleInput};
 use crate::srs::MASTERY_INTERVAL;
@@ -56,43 +56,50 @@ fn color_or_default(c: Option<String>) -> String {
 }
 
 #[tauri::command]
-pub fn list_modules(db: State<'_, Db>) -> AppResult<Vec<Module>> {
-    query_modules(&*lock(&db)?)
+pub async fn list_modules(db: State<'_, Db>) -> AppResult<Vec<Module>> {
+    db.run(|conn| query_modules(conn)).await
 }
 
 #[tauri::command]
-pub fn create_module(db: State<'_, Db>, input: ModuleInput) -> AppResult<Module> {
-    let conn = lock(&db)?;
+pub async fn create_module(db: State<'_, Db>, input: ModuleInput) -> AppResult<Module> {
     let name = require(&input.name, "nombre", 80)?;
-    conn.execute(
-        "INSERT INTO modules (name, description, color) VALUES (?1, ?2, ?3)",
-        params![name, input.description.unwrap_or_default().trim(), color_or_default(input.color)],
-    )
-    .map_err(|e| unique_violation(e, "Ya existe un módulo con ese nombre"))?;
-    get_module(&conn, conn.last_insert_rowid())
-}
-
-#[tauri::command]
-pub fn update_module(db: State<'_, Db>, id: i64, input: ModuleInput) -> AppResult<Module> {
-    let conn = lock(&db)?;
-    let name = require(&input.name, "nombre", 80)?;
-    let n = conn
-        .execute(
-            "UPDATE modules SET name = ?1, description = ?2, color = ?3 WHERE id = ?4",
-            params![name, input.description.unwrap_or_default().trim(), color_or_default(input.color), id],
+    db.run(move |conn| {
+        conn.execute(
+            "INSERT INTO modules (name, description, color) VALUES (?1, ?2, ?3)",
+            params![name, input.description.unwrap_or_default().trim(), color_or_default(input.color)],
         )
         .map_err(|e| unique_violation(e, "Ya existe un módulo con ese nombre"))?;
-    if n == 0 {
-        return Err(AppError::NotFound(format!("módulo {id}")));
-    }
-    get_module(&conn, id)
+        get_module(conn, conn.last_insert_rowid())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn delete_module(db: State<'_, Db>, id: i64) -> AppResult<()> {
-    let n = lock(&db)?.execute("DELETE FROM modules WHERE id = ?1", [id])?;
-    if n == 0 {
-        return Err(AppError::NotFound(format!("módulo {id}")));
-    }
-    Ok(())
+pub async fn update_module(db: State<'_, Db>, id: i64, input: ModuleInput) -> AppResult<Module> {
+    let name = require(&input.name, "nombre", 80)?;
+    db.run(move |conn| {
+        let n = conn
+            .execute(
+                "UPDATE modules SET name = ?1, description = ?2, color = ?3 WHERE id = ?4",
+                params![name, input.description.unwrap_or_default().trim(), color_or_default(input.color), id],
+            )
+            .map_err(|e| unique_violation(e, "Ya existe un módulo con ese nombre"))?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("módulo {id}")));
+        }
+        get_module(conn, id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_module(db: State<'_, Db>, id: i64) -> AppResult<()> {
+    db.run(move |conn| {
+        let n = conn.execute("DELETE FROM modules WHERE id = ?1", [id])?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("módulo {id}")));
+        }
+        Ok(())
+    })
+    .await
 }

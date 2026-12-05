@@ -1,16 +1,16 @@
 import { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { AlertTriangle, Bot, CheckCircle2, FolderOpen, FolderSearch, GitBranch, Loader2, Sparkles } from "lucide-react";
+import { AlertTriangle, Bot, CheckCircle2, FolderOpen, FolderSearch, GitBranch, Loader2, Sparkles, X } from "lucide-react";
 import { Badge, Button, Card, Input, Label, PageHeader, Select, Tabs, cx } from "../components/ui";
 import { useApp } from "../context/AppContext";
 import { api } from "../lib/api";
 import { EXTENSIONS } from "../lib/languages";
-import type { AiStatus, ImportSummary } from "../lib/types";
+import type { AiStatus, ImportProgress, ImportSummary } from "../lib/types";
 
 type SourceType = "git" | "folder";
 
 export default function ImportPage() {
-  const { modules, toast, toastError, bumpData, setView } = useApp();
+  const { modules, toastError, setView, importState, startImport, cancelImport } = useApp();
   const [sourceType, setSourceType] = useState<SourceType>("git");
   const [url, setUrl] = useState("");
   const [folder, setFolder] = useState("");
@@ -22,8 +22,7 @@ export default function ImportPage() {
   const [apiKey, setApiKey] = useState("");
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
   const [checking, setChecking] = useState(false);
-  const [importing, setImporting] = useState(false);
-  const [summary, setSummary] = useState<ImportSummary | null>(null);
+  const { running: importing, cancelling, progress, summary } = importState;
 
   useEffect(() => {
     api
@@ -33,8 +32,8 @@ export default function ImportPage() {
         if (s.ai_model) setModel(s.ai_model);
         if (s.import_extensions) setExts(s.import_extensions.split(",").filter(Boolean));
       })
-      .catch(() => {});
-  }, []);
+      .catch(toastError);
+  }, [toastError]);
 
   const pickFolder = async () => {
     try {
@@ -60,6 +59,8 @@ export default function ImportPage() {
 
   useEffect(() => {
     if (useAi && !aiStatus) void checkAi();
+    // Solo al activar la casilla: `checkAi` cambia en cada render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [useAi]);
 
   const toggleExt = (e: string) => setExts((cur) => (cur.includes(e) ? cur.filter((x) => x !== e) : [...cur, e]));
@@ -67,29 +68,17 @@ export default function ImportPage() {
   const canImport = exts.length > 0 && (sourceType === "git" ? url.trim().length > 0 : folder.trim().length > 0);
 
   const run = async () => {
-    setImporting(true);
-    setSummary(null);
-    try {
-      void api.setSetting("import_extensions", exts.join(","));
-      if (useAi) {
-        void api.setSetting("ai_endpoint", endpoint);
-        void api.setSetting("ai_model", model);
-      }
-      const res = await api.importSource({
-        source: sourceType === "git" ? { type: "git", url: url.trim() } : { type: "folder", path: folder.trim() },
-        extensions: exts,
-        targetModuleId: target === "auto" ? null : target,
-        useAi,
-        ai: useAi ? { endpoint, model, apiKey: apiKey || null } : null,
-      });
-      setSummary(res);
-      bumpData();
-      toast(`Importación completada: ${res.flashcards + res.aiFlashcards} flashcards generadas`);
-    } catch (e) {
-      toastError(e);
-    } finally {
-      setImporting(false);
-    }
+    // Guardar preferencias no debe bloquear la importación, pero un fallo se notifica.
+    const saves = [api.setSetting("import_extensions", exts.join(","))];
+    if (useAi) saves.push(api.setSetting("ai_endpoint", endpoint), api.setSetting("ai_model", model));
+    Promise.all(saves).catch(toastError);
+    await startImport({
+      source: sourceType === "git" ? { type: "git", url: url.trim() } : { type: "folder", path: folder.trim() },
+      extensions: exts,
+      targetModuleId: target === "auto" ? null : target,
+      useAi,
+      ai: useAi ? { endpoint, model, apiKey: apiKey || null } : null,
+    });
   };
 
   return (
@@ -213,18 +202,57 @@ export default function ImportPage() {
           </Card>
 
           <div className="flex flex-col gap-5">
-            {importing && (
-              <Card className="flex items-center gap-3 p-5 text-sm text-muted">
-                <Loader2 className="size-5 animate-spin text-accent" />
-                {sourceType === "git" ? "Clonando y analizando el repositorio…" : "Analizando archivos…"}
-                {useAi && " La IA puede tardar unos minutos."}
-              </Card>
-            )}
+            {importing && <ProgressCard progress={progress} cancelling={cancelling} onCancel={cancelImport} />}
             {summary ? <SummaryCard summary={summary} onGo={() => setView("flashcards")} /> : !importing && <Conventions />}
           </div>
         </div>
       </div>
     </div>
+  );
+}
+
+const STAGES: Record<ImportProgress["stage"], string> = {
+  git: "Sincronizando repositorio",
+  scan: "Analizando archivos",
+  ai: "Generando tarjetas con IA",
+  save: "Guardando",
+  done: "Terminado",
+};
+
+function ProgressCard({ progress, cancelling, onCancel }: { progress: ImportProgress | null; cancelling: boolean; onCancel: () => void }) {
+  const determinate = !!progress && progress.total > 0;
+  const pct = determinate ? Math.min(100, Math.round((progress.current / progress.total) * 100)) : 0;
+  return (
+    <Card className="p-5 text-sm" aria-live="polite">
+      <div className="flex items-center gap-3">
+        <Loader2 className="size-5 shrink-0 animate-spin text-accent" />
+        <div className="min-w-0 flex-1">
+          <div className="font-medium text-white">{cancelling ? "Cancelando…" : progress ? STAGES[progress.stage] : "Preparando…"}</div>
+          {progress && (
+            <div className="truncate font-mono text-[11px] text-faint" title={progress.message}>
+              {progress.message}
+              {progress.stage === "scan" && !determinate && progress.current > 0 && ` · ${progress.current} archivos`}
+            </div>
+          )}
+        </div>
+        <Button size="sm" variant="ghost" onClick={onCancel} disabled={cancelling} icon={<X className="size-4" />}>
+          Cancelar
+        </Button>
+      </div>
+      <div
+        className="mt-4 h-1.5 overflow-hidden rounded-full bg-panel-3"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={determinate ? pct : undefined}
+      >
+        <div
+          className={cx("h-full rounded-full bg-accent transition-all", !determinate && "w-1/3 animate-pulse")}
+          style={determinate ? { width: `${pct}%` } : undefined}
+        />
+      </div>
+      <p className="mt-3 text-xs text-faint">Puedes cambiar de pestaña: la importación sigue en segundo plano.</p>
+    </Card>
   );
 }
 
@@ -241,8 +269,28 @@ function SummaryCard({ summary: s, onGo }: { summary: ImportSummary; onGo: () =>
       <dl className="grid grid-cols-2 gap-y-1.5 text-[13px]">
         <dt className="text-muted">Archivos encontrados</dt>
         <dd className="text-right tabular-nums text-fg">{s.filesScanned}</dd>
-        <dt className="text-muted">Duplicados omitidos (SHA-256)</dt>
+        <dt className="text-muted">Sin cambios / duplicados (SHA-256)</dt>
         <dd className="text-right tabular-nums text-fg">{s.duplicatesSkipped}</dd>
+        {s.notesUpdated > 0 && (
+          <>
+            <dt className="text-muted">Apuntes actualizados</dt>
+            <dd className="text-right tabular-nums text-fg">{s.notesUpdated}</dd>
+          </>
+        )}
+        {s.cardsRemoved > 0 && (
+          <>
+            <dt className="text-muted">Tarjetas sin repasar sustituidas</dt>
+            <dd className="text-right tabular-nums text-fg">{s.cardsRemoved}</dd>
+          </>
+        )}
+        {s.cardsMarkedStale > 0 && (
+          <>
+            <dt className="text-muted" title="Se conservan con su historial; revísalas o edítalas">
+              Tarjetas con «origen modificado»
+            </dt>
+            <dd className="text-right tabular-nums text-warn">{s.cardsMarkedStale}</dd>
+          </>
+        )}
         {s.gitAction && (
           <>
             <dt className="text-muted">Repositorio</dt>
