@@ -1,0 +1,37 @@
+[package]
+name = "fp-study-hub"
+version = "0.1.0"
+description = "FP Study Hub: estudio offline-first para módulos de FP (DAM/DAW)"
+edition = "2021"
+rust-version = "1.80"
+
+[lib]
+name = "fp_study_hub_lib"
+# App solo de escritorio: sin `cdylib` (solo lo necesitan iOS/Android). Además, con el
+# toolchain windows-gnu un cdylib de Tauri supera el límite de 65 535 exports de ld.
+crate-type = ["staticlib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+pulldown-cmark = { version = "0.12", default-features = false }
+walkdir = "2"
+regex = "1"
+sha2 = "0.10"
+thiserror = "2"
+chrono = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["process", "time"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
