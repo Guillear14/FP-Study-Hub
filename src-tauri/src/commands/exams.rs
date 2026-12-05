@@ -2,7 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use tauri::State;
 
 use super::{require, Db};
-use crate::db::{insert_card, lock};
+use crate::db::insert_card;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     CardDraft, ExamAttemptSummary, ExamConfig, ExamMistake, ExamResult, ExamSubmission, Question, QuestionInput,
@@ -57,33 +57,43 @@ pub fn insert_question(conn: &Connection, q: &QuestionInput) -> AppResult<i64> {
 }
 
 #[tauri::command]
-pub fn list_questions(db: State<'_, Db>, module_id: Option<i64>) -> AppResult<Vec<Question>> {
-    let conn = lock(&db)?;
-    let mut stmt = conn.prepare(&format!("{Q_SELECT} WHERE (?1 IS NULL OR q.module_id = ?1) ORDER BY q.id DESC"))?;
-    let rows = stmt.query_map([module_id], map_question)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+pub async fn list_questions(db: State<'_, Db>, module_id: Option<i64>) -> AppResult<Vec<Question>> {
+    db.run(move |conn| {
+        let mut stmt = conn.prepare(&format!("{Q_SELECT} WHERE (?1 IS NULL OR q.module_id = ?1) ORDER BY q.id DESC"))?;
+        let rows = stmt.query_map([module_id], map_question)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn create_question(db: State<'_, Db>, input: QuestionInput) -> AppResult<Question> {
-    let conn = lock(&db)?;
-    let id = insert_question(&conn, &input)?;
-    Ok(conn.query_row(&format!("{Q_SELECT} WHERE q.id = ?1"), [id], map_question)?)
+pub async fn create_question(db: State<'_, Db>, input: QuestionInput) -> AppResult<Question> {
+    db.run(move |conn| {
+        let id = insert_question(conn, &input)?;
+        Ok(conn.query_row(&format!("{Q_SELECT} WHERE q.id = ?1"), [id], map_question)?)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn delete_question(db: State<'_, Db>, id: i64) -> AppResult<()> {
-    let n = lock(&db)?.execute("DELETE FROM questions WHERE id = ?1", [id])?;
-    if n == 0 {
-        return Err(AppError::NotFound(format!("pregunta {id}")));
-    }
-    Ok(())
+pub async fn delete_question(db: State<'_, Db>, id: i64) -> AppResult<()> {
+    db.run(move |conn| {
+        let n = conn.execute("DELETE FROM questions WHERE id = ?1", [id])?;
+        if n == 0 {
+            return Err(AppError::NotFound(format!("pregunta {id}")));
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Selección aleatoria de preguntas para un intento.
 #[tauri::command]
-pub fn start_exam(db: State<'_, Db>, config: ExamConfig) -> AppResult<Vec<Question>> {
-    let conn = lock(&db)?;
+pub async fn start_exam(db: State<'_, Db>, config: ExamConfig) -> AppResult<Vec<Question>> {
+    db.run(move |conn| pick_questions(conn, &config)).await
+}
+
+fn pick_questions(conn: &Connection, config: &ExamConfig) -> AppResult<Vec<Question>> {
     let count = config.count.clamp(1, 100);
     let mut stmt =
         conn.prepare(&format!("{Q_SELECT} WHERE (?1 IS NULL OR q.module_id = ?1) ORDER BY RANDOM() LIMIT ?2"))?;
@@ -169,13 +179,13 @@ pub fn load_result(conn: &Connection, attempt_id: i64) -> AppResult<ExamResult> 
 }
 
 #[tauri::command]
-pub fn submit_exam(db: State<'_, Db>, submission: ExamSubmission) -> AppResult<ExamResult> {
-    grade(&mut *lock(&db)?, &submission)
+pub async fn submit_exam(db: State<'_, Db>, submission: ExamSubmission) -> AppResult<ExamResult> {
+    db.run(move |conn| grade(conn, &submission)).await
 }
 
 #[tauri::command]
-pub fn get_attempt(db: State<'_, Db>, id: i64) -> AppResult<ExamResult> {
-    load_result(&*lock(&db)?, id)
+pub async fn get_attempt(db: State<'_, Db>, id: i64) -> AppResult<ExamResult> {
+    db.run(move |conn| load_result(conn, id)).await
 }
 
 pub fn query_attempts(conn: &Connection, limit: i64) -> AppResult<Vec<ExamAttemptSummary>> {
@@ -198,15 +208,19 @@ pub fn query_attempts(conn: &Connection, limit: i64) -> AppResult<Vec<ExamAttemp
 }
 
 #[tauri::command]
-pub fn list_attempts(db: State<'_, Db>, limit: Option<i64>) -> AppResult<Vec<ExamAttemptSummary>> {
-    query_attempts(&*lock(&db)?, limit.unwrap_or(50).clamp(1, 500))
+pub async fn list_attempts(db: State<'_, Db>, limit: Option<i64>) -> AppResult<Vec<ExamAttemptSummary>> {
+    let limit = limit.unwrap_or(50).clamp(1, 500);
+    db.run(move |conn| query_attempts(conn, limit)).await
 }
 
 /// Convierte los fallos de un intento en flashcards para repasarlos.
 #[tauri::command]
-pub fn cards_from_attempt(db: State<'_, Db>, id: i64) -> AppResult<i64> {
-    let conn = lock(&db)?;
-    let result = load_result(&conn, id)?;
+pub async fn cards_from_attempt(db: State<'_, Db>, id: i64) -> AppResult<i64> {
+    db.run(move |conn| mistakes_to_cards(conn, id)).await
+}
+
+fn mistakes_to_cards(conn: &Connection, id: i64) -> AppResult<i64> {
+    let result = load_result(conn, id)?;
     let mut inserted = 0;
     for m in &result.mistakes {
         let q = &m.question;
@@ -222,7 +236,7 @@ pub fn cards_from_attempt(db: State<'_, Db>, id: i64) -> AppResult<i64> {
             language: if super::flashcards::LANGUAGES.contains(&lang.as_str()) { lang } else { "markdown".into() },
             card_type: "exam_mistake".into(),
         };
-        if insert_card(&conn, q.module_id, None, &card, "exam")? {
+        if insert_card(conn, q.module_id, None, &card, "exam")? {
             inserted += 1;
         }
     }

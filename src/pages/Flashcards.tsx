@@ -10,6 +10,24 @@ import type { Flashcard, FlashcardInput } from "../lib/types";
 
 type Tab = "review" | "manage";
 
+/** Elemento de la cola de repaso. `practice`: re-aparición de una tarjeta «Difícil» que no se envía al backend. */
+interface QueueItem {
+  card: Flashcard;
+  practice: boolean;
+}
+
+const STALE_HINT = "El archivo de origen cambió después de que repasaras esta tarjeta. Revísala o edítala.";
+
+function StaleBadge() {
+  return (
+    <span title={STALE_HINT}>
+      <Badge color="#fbbf24">origen modificado</Badge>
+    </span>
+  );
+}
+
+const dayLabel = (d: number) => (d === 1 ? "1 día" : `${d} días`);
+
 export default function Flashcards() {
   const { activeModuleId, setActiveModuleId, modules } = useApp();
   const [tab, setTab] = useState<Tab>("review");
@@ -58,10 +76,12 @@ export default function Flashcards() {
 
 function Review({ moduleId, language }: { moduleId: number | null; language: string | null }) {
   const { toastError, bumpData } = useApp();
-  const [queue, setQueue] = useState<Flashcard[] | null>(null);
+  const [queue, setQueue] = useState<QueueItem[] | null>(null);
   const [index, setIndex] = useState(0);
   const [flipped, setFlipped] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Ref además del estado: dos pulsaciones rápidas de «2» no deben enviar dos repasos.
+  const busyRef = useRef(false);
   const [stats, setStats] = useState({ hard: 0, good: 0, easy: 0 });
   const [initialSize, setInitialSize] = useState(0);
   const requeued = useRef(new Set<number>());
@@ -72,7 +92,7 @@ function Review({ moduleId, language }: { moduleId: number | null; language: str
     setQueue(null);
     try {
       const q = await api.getReviewQueue(moduleId, language, 100);
-      setQueue(q);
+      setQueue(q.map((card) => ({ card, practice: false })));
       setInitialSize(q.length);
       setIndex(0);
       setFlipped(false);
@@ -89,7 +109,8 @@ function Review({ moduleId, language }: { moduleId: number | null; language: str
     void load();
   }, [load]);
 
-  const card = queue?.[index];
+  const item = queue?.[index];
+  const card = item?.card;
   const finished = queue !== null && index >= queue.length;
 
   // Registra el tiempo de la sesión de repaso al terminar.
@@ -99,41 +120,53 @@ function Review({ moduleId, language }: { moduleId: number | null; language: str
     const minutes = Math.max(1, Math.round((Date.now() - started.current) / 60000));
     api
       .logStudySession(moduleId, "review", minutes)
-      .catch(() => {})
+      .catch(toastError)
       .finally(bumpData);
-  }, [finished, stats, moduleId, bumpData]);
+  }, [finished, stats, moduleId, bumpData, toastError]);
 
   const rate = useCallback(
     async (rating: 1 | 2 | 3) => {
-      if (!card || !flipped || busy) return;
-      setBusy(true);
-      try {
-        await api.reviewFlashcard(card.id, rating);
-        setStats((s) => ({ hard: s.hard + (rating === 1 ? 1 : 0), good: s.good + (rating === 2 ? 1 : 0), easy: s.easy + (rating === 3 ? 1 : 0) }));
-        // "Difícil" vuelve a salir una vez al final de la sesión.
-        if (rating === 1 && !requeued.current.has(card.id)) {
-          requeued.current.add(card.id);
-          setQueue((q) => (q ? [...q, card] : q));
-        }
+      if (!item || !flipped || busyRef.current) return;
+      const advance = () => {
         setFlipped(false);
         setIndex((i) => i + 1);
+      };
+      // La re-aparición en la misma sesión es solo práctica: el SM-2 ya registró el fallo.
+      if (item.practice) {
+        advance();
+        return;
+      }
+      busyRef.current = true;
+      setBusy(true);
+      try {
+        await api.reviewFlashcard(item.card.id, rating);
+        setStats((s) => ({ hard: s.hard + (rating === 1 ? 1 : 0), good: s.good + (rating === 2 ? 1 : 0), easy: s.easy + (rating === 3 ? 1 : 0) }));
+        // «Difícil» vuelve a salir una vez al final de la sesión, como práctica.
+        if (rating === 1 && !requeued.current.has(item.card.id)) {
+          requeued.current.add(item.card.id);
+          setQueue((q) => (q ? [...q, { card: item.card, practice: true }] : q));
+        }
+        advance();
       } catch (e) {
         toastError(e);
       } finally {
+        busyRef.current = false;
         setBusy(false);
       }
     },
-    [card, flipped, busy, toastError],
+    [item, flipped, toastError],
   );
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
-      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT") return;
+      if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+      if (document.querySelector("[role=dialog]")) return;
       if (e.code === "Space") {
         e.preventDefault();
         if (card) setFlipped((f) => !f);
-      } else if (["1", "2", "3"].includes(e.key) && !e.ctrlKey && !e.metaKey) {
+      } else if (["1", "2", "3"].includes(e.key)) {
         void rate(Number(e.key) as 1 | 2 | 3);
       }
     };
@@ -178,7 +211,7 @@ function Review({ moduleId, language }: { moduleId: number | null; language: str
         <div className="flip w-full max-w-3xl">
           <div className={cx("flip-inner min-h-[360px]", flipped && "flipped")}>
             <Card className="flip-face min-h-[360px] p-8 cursor-pointer" onClick={() => setFlipped(true)}>
-              <CardMeta card={card} side="Pregunta" />
+              <CardMeta card={card} side={item?.practice ? "Pregunta · práctica" : "Pregunta"} />
               <Markdown content={card.front} />
             </Card>
             <Card className="flip-face flip-back overflow-y-auto border-accent-strong/40 p-8 cursor-pointer" onClick={() => setFlipped(false)}>
@@ -196,9 +229,17 @@ function Review({ moduleId, language }: { moduleId: number | null; language: str
           </Button>
         ) : (
           <>
-            <RateButton label="Difícil" hint="mañana" k="1" color="#f87171" onClick={() => rate(1)} disabled={busy} />
-            <RateButton label="Bien" hint={card ? nextHint(card, 2) : ""} k="2" color="#818cf8" onClick={() => rate(2)} disabled={busy} />
-            <RateButton label="Fácil" hint={card ? nextHint(card, 3) : ""} k="3" color="#34d399" onClick={() => rate(3)} disabled={busy} />
+            {(["Difícil", "Bien", "Fácil"] as const).map((label, i) => (
+              <RateButton
+                key={label}
+                label={label}
+                hint={item?.practice ? "práctica" : card ? dayLabel(card.nextIntervals[i]) : ""}
+                k={String(i + 1)}
+                color={["#f87171", "#818cf8", "#34d399"][i]}
+                onClick={() => rate((i + 1) as 1 | 2 | 3)}
+                disabled={busy}
+              />
+            ))}
           </>
         )}
       </div>
@@ -206,21 +247,12 @@ function Review({ moduleId, language }: { moduleId: number | null; language: str
   );
 }
 
-/** Previsualización del intervalo (misma fórmula que src-tauri/src/srs.rs). */
-function nextHint(c: Flashcard, rating: 2 | 3): string {
-  const reps = c.repetitions + 1;
-  let days: number;
-  if (rating === 2) days = reps === 1 ? 1 : reps === 2 ? 3 : Math.max(Math.round(Math.max(c.intervalDays, 1) * c.ease), c.intervalDays + 1);
-  else days = reps === 1 ? 4 : Math.max(Math.round(Math.max(c.intervalDays, 1) * (c.ease + 0.15) * 1.3), c.intervalDays + 2);
-  days = Math.min(days, 365);
-  return days === 1 ? "1 día" : `${days} días`;
-}
-
 function CardMeta({ card, side }: { card: Flashcard; side: string }) {
   return (
     <div className="mb-5 flex items-center gap-2">
       <span className="text-[11px] font-semibold uppercase tracking-wider text-faint">{side}</span>
       <span className="ml-auto" />
+      {card.stale && <StaleBadge />}
       <Badge>{card.moduleName}</Badge>
       <Badge color={languageColor(card.language)}>{languageLabel(card.language)}</Badge>
       <Badge>{CARD_TYPES[card.cardType] ?? card.cardType}</Badge>
@@ -344,6 +376,7 @@ function Manage({ moduleId, language }: { moduleId: number | null; language: str
                   </td>
                   <td className="px-3 py-2.5">
                     <div className="flex gap-1">
+                      {c.stale && <StaleBadge />}
                       <Badge color={languageColor(c.language)}>{languageLabel(c.language)}</Badge>
                       <Badge>{CARD_TYPES[c.cardType] ?? c.cardType}</Badge>
                     </div>
@@ -373,6 +406,7 @@ function Manage({ moduleId, language }: { moduleId: number | null; language: str
             <Markdown content={preview.front} />
             <div className="border-t border-dashed border-line-2" />
             <Markdown content={preview.back} />
+            {preview.stale && <p className="text-xs text-warn">{STALE_HINT} Al guardarla editada deja de marcarse.</p>}
             <div className="text-xs text-faint">
               Facilidad {preview.ease.toFixed(2)} · intervalo {preview.intervalDays} d · {preview.repetitions} repeticiones · {preview.lapses} fallos · origen {preview.source}
             </div>

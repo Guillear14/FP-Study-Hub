@@ -71,6 +71,10 @@ export interface Flashcard {
   lapses: number;
   dueDate: string;
   lastReviewed: string | null;
+  /** El archivo de origen cambió tras importarla y ya tenía repasos. */
+  stale: boolean;
+  /** Días hasta el próximo repaso si se pulsa Difícil, Bien o Fácil (calculado en Rust). */
+  nextIntervals: [number, number, number];
 }
 
 export interface FlashcardInput {
@@ -167,9 +171,22 @@ export interface ImportSummary {
   flashcards: number;
   aiFlashcards: number;
   duplicatesSkipped: number;
+  notesUpdated: number;
+  cardsRemoved: number;
+  cardsMarkedStale: number;
   modulesCreated: string[];
   modulesUsed: string[];
   warnings: string[];
+}
+
+export type ImportStage = "git" | "scan" | "ai" | "save" | "done";
+
+/** Evento de progreso enviado por el backend durante una importación. */
+export interface ImportProgress {
+  stage: ImportStage;
+  message: string;
+  current: number;
+  total: number;
 }
 
 export interface AiStatus {

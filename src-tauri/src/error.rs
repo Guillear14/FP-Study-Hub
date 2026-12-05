@@ -23,8 +23,10 @@ pub enum AppError {
     Validation(String),
     #[error("No encontrado: {0}")]
     NotFound(String),
-    #[error("El acceso a la base de datos quedó bloqueado por un fallo anterior")]
-    Lock,
+    #[error("Operación cancelada")]
+    Cancelled,
+    #[error("Tarea interna interrumpida: {0}")]
+    Task(String),
 }
 
 impl AppError {
@@ -39,7 +41,8 @@ impl AppError {
             AppError::Ai(_) => "ai",
             AppError::Validation(_) => "validation",
             AppError::NotFound(_) => "notFound",
-            AppError::Lock => "lock",
+            AppError::Cancelled => "cancelled",
+            AppError::Task(_) => "task",
         }
     }
 }

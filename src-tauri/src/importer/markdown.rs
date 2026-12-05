@@ -123,6 +123,15 @@ pub fn sections(md: &str) -> Vec<Section> {
             Event::Start(Tag::List(_)) => list_depth += 1,
             Event::End(TagEnd::List(_)) => list_depth = list_depth.saturating_sub(1),
             Event::Start(Tag::Item) if list_depth == 1 => item_buf = Some(String::new()),
+            // Sublista: su texto se une a la viñeta padre con un separador.
+            Event::Start(Tag::Item) => {
+                if let Some(item) = item_buf.as_mut() {
+                    let trimmed = item.trim_end();
+                    let sep = if trimmed.is_empty() || trimmed.ends_with(':') { " " } else { "; " };
+                    item.truncate(trimmed.len());
+                    item.push_str(sep);
+                }
+            }
             Event::End(TagEnd::Item) if list_depth == 1 => {
                 if let (Some(text), Some(sec)) = (item_buf.take(), current.as_mut()) {
                     let text = text.trim().to_string();
@@ -183,11 +192,31 @@ pub fn sections(md: &str) -> Vec<Section> {
     out
 }
 
-/// Primer `# Título` del documento, si existe.
+/// Primer título de nivel 1 del documento (`# Título` o subrayado con `===`).
+///
+/// Usa el AST, así que un `# comentario` dentro de un bloque de código no cuenta.
 pub fn title(md: &str) -> Option<String> {
-    md.lines()
-        .find_map(|l| l.strip_prefix("# ").map(|t| t.trim().to_string()))
-        .filter(|t| !t.is_empty())
+    let mut in_h1 = false;
+    let mut buf = String::new();
+    for event in Parser::new_ext(md.trim_start_matches('\u{feff}'), Options::empty()) {
+        match event {
+            Event::Start(Tag::Heading { level: HeadingLevel::H1, .. }) => {
+                in_h1 = true;
+                buf.clear();
+            }
+            Event::End(TagEnd::Heading(HeadingLevel::H1)) => {
+                let t = buf.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !t.is_empty() {
+                    return Some(t);
+                }
+                in_h1 = false;
+            }
+            Event::Text(t) | Event::Code(t) if in_h1 => buf.push_str(&t),
+            Event::SoftBreak | Event::HardBreak if in_h1 => buf.push(' '),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn section_card(sec: &Section) -> Option<CardDraft> {
@@ -284,20 +313,34 @@ fn def_card(term: &str, def: &str) -> CardDraft {
     }
 }
 
-/// Líneas del documento, sustituyendo por vacías las que están dentro de ``` ```.
+/// Longitud y carácter de una valla de código (```` ``` ```` o `~~~`) al inicio de línea.
+fn fence_of(line: &str) -> Option<(char, usize)> {
+    let t = line.trim_start();
+    if line.len() - t.len() > 3 {
+        return None; // con 4+ espacios es código indentado, no una valla
+    }
+    let c = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let n = t.chars().take_while(|x| *x == c).count();
+    (n >= 3).then_some((c, n))
+}
+
+/// Líneas del documento, sustituyendo por vacías las que están dentro de bloques de código.
+/// Una valla solo se cierra con otra del mismo carácter y al menos la misma longitud
+/// (así ```` ```` ```` puede contener ```` ``` ````).
 fn outside_fences(md: &str) -> Vec<&str> {
-    let mut in_fence = false;
+    let mut open: Option<(char, usize)> = None;
     md.lines()
-        .map(|l| {
-            let t = l.trim_start();
-            if t.starts_with("```") || t.starts_with("~~~") {
-                in_fence = !in_fence;
+        .map(|l| match (open, fence_of(l)) {
+            (None, Some(f)) => {
+                open = Some(f);
                 ""
-            } else if in_fence {
-                ""
-            } else {
-                l
             }
+            (Some((c, n)), Some((c2, n2))) if c == c2 && n2 >= n && l.trim().chars().all(|x| x == c) => {
+                open = None;
+                ""
+            }
+            (Some(_), _) => "",
+            (None, None) => l,
         })
         .collect()
 }
@@ -394,5 +437,61 @@ A: nada
     fn title_is_first_h1() {
         assert_eq!(title(SAMPLE).as_deref(), Some("Acceso a Datos"));
         assert_eq!(title("sin título"), None);
+        assert_eq!(title(""), None);
+        assert_eq!(title("#"), None, "un H1 vacío no es título");
+    }
+
+    #[test]
+    fn title_ignores_code_and_accepts_setext_and_bom() {
+        let md = "```bash\n# instala dependencias\nnpm i\n```\n\n# Título `real`\n";
+        assert_eq!(title(md).as_deref(), Some("Título real"));
+        assert_eq!(title("Hilos en Java\n=============\n\nTexto").as_deref(), Some("Hilos en Java"));
+        assert_eq!(title("\u{feff}# Con BOM\n").as_deref(), Some("Con BOM"));
+        assert_eq!(title("## Solo H2\n").as_deref(), None);
+    }
+
+    #[test]
+    fn nested_lists_tables_and_callouts() {
+        let md = "## Colecciones\n\n> [!TIP] Usa la interfaz, no la implementación.\n\n- Listas:\n  - `ArrayList`\n  - `LinkedList`\n- Conjuntos\n  - `HashSet`\n\n| a | b |\n|---|---|\n| no | resume |\n";
+        let secs = sections(md);
+        assert_eq!(secs.len(), 1);
+        assert_eq!(secs[0].paragraph, "Usa la interfaz, no la implementación.", "sin el marcador del callout");
+        assert_eq!(secs[0].bullets, vec!["Listas: `ArrayList`; `LinkedList`", "Conjuntos; `HashSet`"]);
+        assert!(!secs[0].paragraph.contains("resume"), "las tablas no se resumen");
+    }
+
+    #[test]
+    fn fences_need_matching_length_and_unclosed_fences_do_not_leak() {
+        let md = "````md\n```\nQ: dentro del bloque externo\nA: no cuenta\n```\n````\n\nP: ¿Qué es un hilo?\nR: Una unidad de ejecución dentro de un proceso.\n";
+        let qa: Vec<_> = qa_cards(md);
+        assert_eq!(qa.len(), 1, "{qa:?}");
+        assert_eq!(qa[0].front, "¿Qué es un hilo?");
+
+        let unclosed = "Q: antes\nA: sí\n\n```\nQ: después de una valla sin cerrar\nA: no";
+        assert_eq!(qa_cards(unclosed).len(), 1);
+    }
+
+    #[test]
+    fn qa_variants_and_malformed_input() {
+        let md = "- **Pregunta:** ¿Qué es JPA?\n- **Respuesta:** La especificación de persistencia de Java.\n\nQ: sin respuesta\n\nTexto normal.\n";
+        let cards = qa_cards(md);
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        assert_eq!(cards[0].front, "¿Qué es JPA?");
+        assert_eq!(cards[0].back, "La especificación de persistencia de Java.");
+
+        for src in ["", "#", "##", "- ", "Q:", "A:", ": def sin término", "```", "| a |\n|---|", "## H\n\n```\nsin cerrar"] {
+            let _ = extract_cards(src);
+            let _ = title(src);
+        }
+        // Una sección que solo tiene código pide reproducir el ejemplo.
+        let only_code = extract_cards("## Ejemplo\n\n```kotlin\nval x = 1\n```\n");
+        assert_eq!(only_code.len(), 1);
+        assert!(only_code[0].back.contains("```kotlin"));
+    }
+
+    #[test]
+    fn cards_are_deduplicated_by_front() {
+        let md = "## JDBC\n\nAPI de Java.\n\n## JDBC\n\nOtra vez.\n";
+        assert_eq!(extract_cards(md).len(), 1);
     }
 }

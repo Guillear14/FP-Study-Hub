@@ -8,14 +8,10 @@ pub mod modules;
 pub mod notes;
 pub mod settings;
 
-use std::sync::Mutex;
-
-use rusqlite::Connection;
-
 use crate::error::AppError;
 
-/// Estado gestionado: conexión única a SQLite.
-pub type Db = Mutex<Connection>;
+/// Estado gestionado: conexión única a SQLite, siempre usada fuera del hilo de la UI.
+pub use crate::db::Db;
 
 /// Traduce violaciones de UNIQUE a un mensaje comprensible.
 pub(crate) fn unique_violation(e: rusqlite::Error, msg: &str) -> AppError {

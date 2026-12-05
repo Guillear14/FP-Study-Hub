@@ -43,19 +43,19 @@ Instaladores en `src-tauri/target/release/bundle/` (`.msi`/`.exe` NSIS en Window
 ## Verificación
 
 ```bash
-npm run build                 # tsc --noEmit + vite build
-cd src-tauri && cargo check   # backend
-cd src-tauri && cargo test    # 27 tests: parsers md/java/kt/cs/sql, SRS, importador, exámenes, seed
+npm run build                                     # tsc --noEmit + vite build
+cd src-tauri && cargo clippy --all-targets -- -D warnings
+cd src-tauri && cargo test                        # parsers md/java/kt/cs/sql (casos reales y límite), SRS con fechas fijas, migración v2, reimportación, git, exámenes, seed
 ```
 
 ## Atajos de teclado
 
 | Atajo | Acción |
 |---|---|
-| `Ctrl+1…5` | Dashboard, Apuntes, Flashcards, Exámenes, Importar |
+| `Ctrl+1…5` | Dashboard, Apuntes, Flashcards, Exámenes, Importar (con un examen en curso pide confirmación) |
 | `Espacio` | Voltear flashcard |
 | `1` / `2` / `3` | Difícil / Bien / Fácil (tras voltear) |
-| `1…n`, `←`/`→`, `Enter` | Elegir opción y navegar en un examen |
+| `1…n`, `←`/`→`, `Enter` | Elegir opción y navegar en un examen (se ignoran con Ctrl/Alt, en campos de texto o con un modal abierto) |
 | `Ctrl+S` | Guardar apunte en el editor |
 | `Esc` | Cerrar modal |
 
@@ -64,7 +64,8 @@ cd src-tauri && cargo test    # 27 tests: parsers md/java/kt/cs/sql, SRS, import
 ```
 src-tauri/src/
 ├─ lib.rs              Builder, setup() (migraciones + seed), registro de comandos
-├─ db.rs               SQLite (WAL, foreign_keys), migraciones con PRAGMA user_version, SHA-256
+├─ db.rs               SQLite (WAL, foreign_keys), migraciones con PRAGMA user_version, SHA-256,
+│                      Db::run → toda consulta se ejecuta en spawn_blocking, nunca en el hilo de la UI
 ├─ error.rs            AppError (thiserror) serializado como { kind, message }
 ├─ models.rs           DTOs serde camelCase
 ├─ srs.rs              Repetición espaciada (SM-2 de 3 botones)
@@ -73,25 +74,40 @@ src-tauri/src/
 └─ importer/
    ├─ mod.rs           walkdir + mapeo subcarpeta→módulo + persistencia transaccional con dedupe
    ├─ markdown.rs      Extractor sobre el AST de pulldown-cmark
-   ├─ code_parser.rs   Extractor regex para .java .kt .cs .sql
-   ├─ git.rs           git clone --depth 1 / git pull --ff-only (tokio::process)
+   ├─ code_parser.rs   Lexer con estado (cadenas, text blocks, verbatim, comentarios anidados) + regex
+   │                   para .java .kt .cs; escáner SQL con BEGIN…END, DELIMITER, $$ y GO
+   ├─ git.rs           git clone --depth 1 / git pull --ff-only (tokio::process, timeout 5 min, cancelable)
    └─ ai.rs            Ollama /api/generate o API OpenAI /v1/chat/completions (reqwest + rustls)
 src/
 ├─ lib/                api.ts (invoke tipado), types.ts, languages.ts
-├─ context/            AppContext: módulo activo, Pomodoro global, toasts
+├─ context/            AppContext: módulo activo, Pomodoro global (por hora de fin), importación en curso, toasts
 ├─ components/         Sidebar, Markdown (GFM + callouts), CodeBlock (highlight.js), Modal, ui
 └─ pages/              Dashboard, Notes (+ cheatsheet), Flashcards, Exams, Import
 ```
 
-**Tablas SQLite:** `modules`, `notes` (hash SHA-256 único), `flashcards` (estado SRS + hash único), `reviews`, `questions` (opciones JSON), `exam_attempts`, `exam_answers`, `study_sessions`, `settings`.
+**Tablas SQLite:** `modules`, `notes` (hash SHA-256 único por módulo + `source_key`/`source_hash`/`edited_locally` para reimportar), `flashcards` (estado SRS + hash único por módulo + `stale`), `reviews`, `questions` (opciones JSON), `exam_attempts`, `exam_answers`, `study_sessions`, `settings`.
 
-**Repetición espaciada:** *Difícil* reinicia la tarjeta (vuelve mañana y se repite una vez al final de la sesión). *Bien* aplica intervalos 1 → 3 → intervalo × facilidad. *Fácil* sube la facilidad y aplica un bonus ×1.3 (máx. 365 días). El **dominio** de un módulo es la media de `min(intervalo, 21) / 21`.
+**Migraciones:** la v2 reconstruye `notes` y `flashcards` (unicidad por módulo, columnas de reimportación) conservando ids, repasos y referencias; se comprueba con `PRAGMA foreign_key_check` antes de confirmar. Se aplica sola al abrir una base de datos existente.
 
-**Permisos (capabilities):** `src-tauri/capabilities/default.json` concede solo `core:default` y `dialog:default`; git y HTTP se ejecutan en Rust, no desde el webview.
+**Repetición espaciada:** *Difícil* reinicia la tarjeta (vuelve mañana y se repite una vez al final de la sesión **como práctica**: esa segunda respuesta no se envía al SM-2, así que no penaliza dos veces). *Bien* aplica intervalos 1 → 3 → intervalo × facilidad. *Fácil* sube la facilidad y aplica un bonus ×1.3 (máx. 365 días). Los días que muestra cada botón los calcula el backend (`srs::preview`), con la misma fórmula que se aplica al responder. El **dominio** de un módulo es la media de `min(intervalo, 21) / 21`.
+
+**Permisos (capabilities):** `src-tauri/capabilities/default.json` concede solo `core:default`, `dialog:allow-open` (selector de carpeta) y `opener:allow-open-url` limitado a `http(s)://*` (los enlaces de los apuntes se abren en el navegador del sistema). git y HTTP se ejecutan en Rust, no desde el webview.
 
 ## Importador y convenciones de comentarios recomendadas
 
-Se recorren las carpetas recursivamente ignorando `.git`, `target`, `bin`, `obj`, `build`, `.gradle`, `.idea`, `node_modules` (y carpetas ocultas). Cada **subcarpeta de primer nivel** se convierte en un módulo (o todo va a un módulo existente). Los archivos idénticos (SHA-256) no se duplican, así que reimportar es seguro.
+Se recorren las carpetas recursivamente ignorando `.git`, `target`, `bin`, `obj`, `build`, `.gradle`, `.idea`, `node_modules` (y carpetas ocultas). Cada **subcarpeta de primer nivel** se convierte en un módulo (o todo va a un módulo existente). Los archivos idénticos (SHA-256) no se duplican dentro de un módulo, así que reimportar es seguro.
+
+**Reimportar** (misma carpeta o misma URL; cada archivo se identifica por origen + ruta relativa):
+
+- Archivo sin cambios → se omite.
+- Archivo modificado → se actualiza el apunte; las tarjetas generadas **sin repasar** se sustituyen por las nuevas y las que ya tienen historial se conservan marcadas como **«origen modificado»** (al editarlas deja de mostrarse la marca).
+- Apunte editado en la app → no se sobrescribe; se avisa en el resumen.
+
+**Progreso y cancelación:** la importación informa de cada fase (git, análisis, IA, guardado) y se puede cancelar; sigue en segundo plano si cambias de vista. Solo puede haber una a la vez. Un clon cancelado o fallido se borra para no dejar carpetas a medias.
+
+**Límites y codificación:** máx. 5 000 archivos, 64 MB en total y 512 KB por archivo (lo que se omite aparece en los avisos). Se detectan BOM UTF-8/UTF-16 y los archivos que no son UTF-8 se leen como Windows-1252 (avisando); los binarios se ignoran.
+
+**Carpetas de repositorios:** cada URL se clona en `repos/<owner>-<repo>-<hash8>`, así `github.com/a/b` y `gitlab.com/a/b` no comparten carpeta. Git nunca pide credenciales de forma interactiva: los repos privados necesitan credenciales ya configuradas (SSH o gestor de credenciales). Las carpetas clonadas con versiones anteriores (`<owner>-<repo>`) ya no se usan y pueden borrarse.
 
 ### Markdown
 
@@ -144,7 +160,7 @@ GROUP BY curso   -- comentario interno = paso clave
 HAVING COUNT(*) > 5;
 ```
 
-Se reconocen `SELECT`/`WITH` (con detección de `JOIN`), `CREATE TABLE/VIEW/INDEX/TRIGGER/PROCEDURE/FUNCTION` (bloques `BEGIN … END`), `INSERT`, `UPDATE`, `DELETE` y `ALTER`.
+Se reconocen `SELECT`/`WITH` (con detección de `JOIN`), `CREATE TABLE/VIEW/INDEX/TRIGGER/PROCEDURE/FUNCTION/EVENT` (bloques `BEGIN … END` anidados con `END IF`/`END LOOP`, `DELIMITER` de MySQL, `$$` de PostgreSQL y `GO` de SQL Server), `INSERT`, `UPDATE`, `DELETE`, `MERGE` y `ALTER`. Valen comentarios `--`, `#` y `/* … */`.
 
 Por cada declaración documentada se generan dos tarjetas: **comentario → firma/implementación** y **código → propósito** (el anverso muestra el código *sin* comentarios).
 

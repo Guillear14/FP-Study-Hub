@@ -9,7 +9,6 @@ mod seed;
 mod srs;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use tauri::Manager;
 
@@ -25,6 +24,7 @@ pub struct AppPaths {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let repos_dir = data_dir.join("repos");
@@ -33,7 +33,8 @@ pub fn run() {
             let mut conn = db::open(&data_dir.join("fp_study_hub.db"))?;
             seed::seed_if_empty(&mut conn)?;
 
-            app.manage(Mutex::new(conn));
+            app.manage(db::Db::new(conn));
+            app.manage(import::ImportState::default());
             app.manage(AppPaths { data_dir, repos_dir });
             Ok(())
         })
@@ -66,6 +67,7 @@ pub fn run() {
             dashboard::get_dashboard,
             dashboard::log_study_session,
             import::import_source,
+            import::cancel_import,
             settings::get_settings,
             settings::set_setting,
             settings::check_ai,

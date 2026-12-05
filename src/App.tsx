@@ -1,13 +1,15 @@
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { AlertCircle, CheckCircle2, Info } from "lucide-react";
 import { Sidebar } from "./components/Sidebar";
-import { cx } from "./components/ui";
+import { Spinner, cx } from "./components/ui";
 import { useApp, type View } from "./context/AppContext";
 import Dashboard from "./pages/Dashboard";
-import Exams from "./pages/Exams";
-import Flashcards from "./pages/Flashcards";
-import ImportPage from "./pages/Import";
-import Notes from "./pages/Notes";
+
+// El resto de vistas se cargan bajo demanda: el arranque solo necesita el panel.
+const Notes = lazy(() => import("./pages/Notes"));
+const Flashcards = lazy(() => import("./pages/Flashcards"));
+const Exams = lazy(() => import("./pages/Exams"));
+const ImportPage = lazy(() => import("./pages/Import"));
 
 const SHORTCUTS: Record<string, View> = { "1": "dashboard", "2": "notes", "3": "flashcards", "4": "exams", "5": "import" };
 
@@ -17,7 +19,7 @@ export default function App() {
   // Ctrl+1…5 para navegar entre vistas.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && SHORTCUTS[e.key]) {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && SHORTCUTS[e.key]) {
         e.preventDefault();
         setView(SHORTCUTS[e.key]);
       }
@@ -30,11 +32,13 @@ export default function App() {
     <div className="flex h-full overflow-hidden">
       <Sidebar />
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {view === "dashboard" && <Dashboard />}
-        {view === "notes" && <Notes />}
-        {view === "flashcards" && <Flashcards />}
-        {view === "exams" && <Exams />}
-        {view === "import" && <ImportPage />}
+        <Suspense fallback={<Spinner />}>
+          {view === "dashboard" && <Dashboard />}
+          {view === "notes" && <Notes />}
+          {view === "flashcards" && <Flashcards />}
+          {view === "exams" && <Exams />}
+          {view === "import" && <ImportPage />}
+        </Suspense>
       </main>
 
       <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-96 flex-col gap-2">
