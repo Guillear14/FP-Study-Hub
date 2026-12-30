@@ -2,3 +2,10 @@ ipconfig | findstr IPv4
 Get-Service sshd
 Get-NetFirewallRule -Name sshd-lan | Select-Object Name,Enabled,Action
 whoami
+Start-Service sshd
+$f = "$env:ProgramData\ssh\administrators_authorized_keys"
+Add-Content -Path $f -Encoding ascii -Value "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0evOuZMqEaybiLImbTsjeeFY1RRnPYoAAcn7dng+0X claude-minecraft"
+icacls $f /inheritance:r /grant "*S-1-5-32-544:F" /grant "*S-1-5-18:F"
+Get-Service sshd
+ipconfig | findstr IPv4
+whoami
